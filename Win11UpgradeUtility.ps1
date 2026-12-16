@@ -111,15 +111,42 @@ $RemoteScript = {
 
         } while ((Get-Date) -lt $Deadline)
 
+        # Only accept a result from a newly completed run.
         if (
             $Task.State -ne "Ready" -or
-            $Info.LastTaskResult -ne 0 -or
             $Info.LastRunTime -le $PreviousRun
         ) {
             throw "Appraiser not completed successfully. State: $($Task.State), Result: $($Info.LastTaskResult)"
         }
 
-        Write-Host "Compatibility Appraiser completed successfully." -ForegroundColor Green
+        if ($Info.LastTaskResult -eq 0) {
+            Write-Host "Compatibility Appraiser completed successfully." -ForegroundColor Green
+            return "Success"
+        }
+
+        if ($Info.LastTaskResult -eq 2147483658) {
+            Write-Host "WARNING: Appraiser returned 0x8000000A (E_PENDING)." -ForegroundColor Yellow
+            Write-Host "A new compatibility assessment could not be confirmed." -ForegroundColor Yellow
+            Write-Host "Existing compatibility data may be outdated." -ForegroundColor Yellow
+            Write-Host ""
+
+            do {
+                $Continue = (Read-Host "Continue anyway? (Y/N, default: N)").Trim().ToUpper()
+
+                if ($Continue -eq "Y") {
+                    Write-Host "Continuing with existing compatibility data." -ForegroundColor Yellow
+                    return "ContinueWithWarning"
+                }
+
+                if ($Continue -in @("N", "")) {
+                    return "Cancelled"
+                }
+
+                Write-Host "Invalid option. Enter Y or N." -ForegroundColor Yellow
+            } while ($true)
+        }
+
+        throw "Appraiser not completed successfully. State: $($Task.State), Result: $($Info.LastTaskResult)"
     }
 
     # --------------------------------------------------
@@ -132,14 +159,44 @@ $RemoteScript = {
         }
 
         $Compatibility = Get-ChildItem $RegPath | ForEach-Object {
-            Get-ItemProperty $_.PSPath |
-                Select-Object PSChildName, UpgEx, UpgExU,
-                    RedReason, GatedBlockId, GatedBlockReason
+            $Data = Get-ItemProperty $_.PSPath
+            $LastAssessment = "Unknown"
+            $AssessmentAge = "Unknown"
+
+            if ($Data.Timestamp -gt 0) {
+                try {
+                    $AssessmentTime = [DateTime]::FromFileTime([long]$Data.Timestamp)
+                    $LastAssessment = $AssessmentTime.ToString("dd.MM.yyyy HH:mm:ss")
+                    $Age = (Get-Date) - $AssessmentTime
+
+                    if ($Age.Ticks -ge 0) {
+                        $AssessmentAge = "{0}d {1}h {2}m" -f $Age.Days, $Age.Hours, $Age.Minutes
+                    }
+                }
+                catch {
+                    # Keep the upgrade indicators visible if the timestamp is invalid.
+                }
+            }
+
+            [PSCustomObject]@{
+                PSChildName    = $Data.PSChildName
+                UpgEx          = $Data.UpgEx
+                UpgExU         = $Data.UpgExU
+                RedReason      = $Data.RedReason
+                GatedBlockId   = $Data.GatedBlockId
+                GatedBlockReason = $Data.GatedBlockReason
+                LastAssessment = $LastAssessment
+                AssessmentAge  = $AssessmentAge
+            }
+        }
+
+        if (-not $Compatibility) {
+            throw "No compatibility assessment data found."
         }
 
         Write-Host ($Compatibility |
             Format-Table -AutoSize |
-            Out-String -Width 200).Trim()
+            Out-String -Width 240).Trim()
     }
 
     # --------------------------------------------------
@@ -171,9 +228,20 @@ $RemoteScript = {
         else {
             Write-Host "No available updates found." -ForegroundColor Yellow
         }
+		
+		$Windows11Upgrade = $Result.Updates |
+		Where-Object {
+			$_.Title -match "^Windows 11$|^Windows 11,\s*(version|razli)|^(upgrade to|nadgradnja na) Windows 11\b"
+		}
+
+		Write-Host ""
+
+		if ($OS.Caption -match "Windows 10" -and -not $Windows11Upgrade) {
+			Write-Host "Windows 11 upgrade not currently offered." -ForegroundColor Yellow
+		}
     }
 
-	# --------------------------------------------------
+    # --------------------------------------------------
     # Upgrade and reboot status
     # --------------------------------------------------
 
@@ -183,9 +251,6 @@ $RemoteScript = {
 
         $WURebootPending = Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired"
         $CBSRebootPending = Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending"
-
-        Write-Host "Checking reboot status..." -ForegroundColor Cyan
-        Write-Host ""
 
         Write-Host "Last boot:          $($OS.LastBootUpTime.ToString('dd.MM.yyyy HH:mm:ss'))"
         Write-Host "WU reboot pending:  $WURebootPending"
@@ -267,43 +332,48 @@ $RemoteScript = {
 
     $OS = Get-CimInstance Win32_OperatingSystem
 
-    Write-Host ""
-    Write-Host "==================================================" -ForegroundColor Cyan
-    Write-Host "Computer: $env:COMPUTERNAME" -ForegroundColor Cyan
-    Write-Host "OS: $($OS.Caption)" -ForegroundColor Cyan
-    Write-Host "Build: $($OS.BuildNumber)" -ForegroundColor Cyan
-    Write-Host "==================================================" -ForegroundColor Cyan
-    Write-Host ""
-
-    if ($Action -notin @("5", "6") -and $OS.Caption -notmatch "Windows 10") {
+	if ($Action -notin @("5", "6") -and $OS.Caption -notmatch "Windows 10") {
 		throw "Computer is not running Windows 10."
 	}
+
+	Write-Host ""
 
     # --------------------------------------------------
     # Execute selected action
     # --------------------------------------------------
 
+    $AppraiserResult = $null
+
     switch ($Action) {
 
         "1" {
-            Write-Host "[1/4] Updating Group Policy..." -ForegroundColor Cyan
+            Write-Host "[1/5] Updating Group Policy..." -ForegroundColor Cyan
             Write-Host ""
             Invoke-PolicyRefresh
 
             Write-Host ""
-            Write-Host "[2/4] Running Compatibility Appraiser..." -ForegroundColor Cyan
+            Write-Host "[2/5] Running Compatibility Appraiser..." -ForegroundColor Cyan
             Write-Host ""
-            Invoke-CompatibilityAppraiser
+            $AppraiserResult = Invoke-CompatibilityAppraiser
+
+            if ($AppraiserResult -eq "Cancelled") {
+                break
+            }
 
             Write-Host ""
-            Write-Host "[3/4] Checking Windows 11 compatibility..." -ForegroundColor Cyan
+            Write-Host "[3/5] Checking Windows 11 compatibility..." -ForegroundColor Cyan
             Write-Host ""
             Get-CompatibilityResults
 
             Write-Host ""
-            Write-Host "[4/4] Searching for available updates..." -ForegroundColor Cyan
+            Write-Host "[4/5] Searching for available updates..." -ForegroundColor Cyan
             Write-Host ""
             Search-AvailableUpdates
+			
+			Write-Host ""
+			Write-Host "[5/5] Checking upgrade and reboot status..." -ForegroundColor Cyan
+			Write-Host ""
+			Get-UpgradeStatus
         }
 
         "2" {
@@ -315,7 +385,11 @@ $RemoteScript = {
         "3" {
             Write-Host "Running Compatibility Appraiser..." -ForegroundColor Cyan
             Write-Host ""
-            Invoke-CompatibilityAppraiser
+            $AppraiserResult = Invoke-CompatibilityAppraiser
+
+            if ($AppraiserResult -eq "Cancelled") {
+                break
+            }
 
             Write-Host ""
             Write-Host "Checking Windows 11 compatibility..." -ForegroundColor Cyan
@@ -334,8 +408,10 @@ $RemoteScript = {
             Write-Host ""
             Search-AvailableUpdates
         }
-		
-		"6" {
+
+        "6" {
+			Write-Host "Checking upgrade and reboot status..." -ForegroundColor Cyan
+			Write-Host ""
             Get-UpgradeStatus
         }
 
@@ -345,8 +421,17 @@ $RemoteScript = {
     }
 
     Write-Host ""
-	Write-Host "Operation completed successfully." -ForegroundColor Green
+
+	if ($AppraiserResult -eq "Cancelled") {
+		Write-Host "${env:COMPUTERNAME}: Operation cancelled by user." -ForegroundColor Yellow
 	}
+	elseif ($AppraiserResult -eq "ContinueWithWarning") {
+		Write-Host "${env:COMPUTERNAME}: Operation completed with warnings." -ForegroundColor Yellow
+	}
+	else {
+		Write-Host "${env:COMPUTERNAME}: Operation completed successfully." -ForegroundColor Green
+	}
+}
 
 # --------------------------------------------------
 # Interactive menu
@@ -363,36 +448,51 @@ while ($true) {
 
         $PC = (Read-Host "Enter computer name (0 to exit)").Trim().ToUpper()
 
-		if ($PC -eq "0") {
-			break
-		}
+        if ($PC -eq "0") {
+            break
+        }
 
-		if ([string]::IsNullOrWhiteSpace($PC)) {
-			continue
-		}
+        if ([string]::IsNullOrWhiteSpace($PC)) {
+            continue
+        }
 
-		Write-Host ""
-		Write-Host "Checking computer availability..." -ForegroundColor Cyan
+        Write-Host ""
+        Write-Host "Checking computer availability..." -ForegroundColor Cyan
 
-		try {
-			Resolve-DnsName -Name $PC -ErrorAction Stop | Out-Null
-			Write-Host "DNS resolution: OK" -ForegroundColor Green
+        try {
+            Resolve-DnsName -Name $PC -ErrorAction Stop | Out-Null
+            Write-Host "DNS resolution: OK" -ForegroundColor Green
 
-			Test-WSMan -ComputerName $PC -ErrorAction Stop | Out-Null
-			Write-Host "WinRM connection: OK" -ForegroundColor Green
-		}
-		catch {
-			Write-Host "Computer validation failed: $PC" -ForegroundColor Red
-			Write-Host $_.Exception.Message -ForegroundColor Red
+            Test-WSMan -ComputerName $PC -ErrorAction Stop | Out-Null
+            Write-Host "WinRM connection: OK" -ForegroundColor Green
+			
+			$ComputerInfo = Invoke-Command -ComputerName $PC -ScriptBlock {
+			$OS = Get-CimInstance Win32_OperatingSystem
+			$DisplayVersion = (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion" -ErrorAction SilentlyContinue).DisplayVersion
 
-			$PC = ""
-			continue
-		}
+			[PSCustomObject]@{
+				OS    = "$($OS.Caption) $DisplayVersion".Trim()
+				Build = $OS.BuildNumber
+			}
+		} -ErrorAction Stop
+        }
+        catch {
+            Write-Host "Computer validation failed: $PC" -ForegroundColor Red
+            Write-Host $_.Exception.Message -ForegroundColor Red
+
+            $PC = ""
+            continue
+        }
     }
 
     Write-Host ""
-    Write-Host "Computer: $PC" -ForegroundColor Cyan
-    Write-Host ""
+	Write-Host "==================================================" -ForegroundColor Cyan
+	Write-Host "Computer: $PC" -ForegroundColor Cyan
+	Write-Host "OS: $($ComputerInfo.OS)" -ForegroundColor Cyan
+	Write-Host "Build: $($ComputerInfo.Build)" -ForegroundColor Cyan
+	Write-Host "==================================================" -ForegroundColor Cyan
+	Write-Host ""
+	
     Write-Host "SELECT ACTION" -ForegroundColor Cyan
     Write-Host "--------------------------------------------------"
     Write-Host "[1] Full upgrade refresh"
@@ -400,7 +500,7 @@ while ($true) {
     Write-Host "[3] Run Compatibility Appraiser"
     Write-Host "[4] Check Windows 11 compatibility"
     Write-Host "[5] Search for available updates"
-	Write-Host "[6] Check upgrade and reboot status"
+    Write-Host "[6] Check upgrade and reboot status"
     Write-Host ""
     Write-Host "[C] Change computer"
     Write-Host "[0] Exit"
@@ -418,9 +518,9 @@ while ($true) {
     }
 
     if ($Choice -notin @("1", "2", "3", "4", "5", "6")) {
-		Write-Warning "Invalid option. Please try again."
-		continue
-	}
+        Write-Warning "Invalid option. Please try again."
+        continue
+    }
 
     try {
         Invoke-Command `
@@ -435,7 +535,7 @@ while ($true) {
         Write-Host $_.Exception.Message -ForegroundColor Red
         Write-Host ""
     }
-	
-	Write-Host ""
-	Read-Host "Press Enter to return to menu" | Out-Null
+
+    Write-Host ""
+    Read-Host "Press Enter to return to menu" | Out-Null
 }
