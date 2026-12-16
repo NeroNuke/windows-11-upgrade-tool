@@ -1,0 +1,27 @@
+# Changelog
+
+## [1.0.0]
+
+First stable release.
+
+- Added Compatibility Appraiser `E_PENDING` handling with optional continuation using existing assessment data.
+- Added compatibility assessment timestamps and age indicators.
+- Added detection of Windows 11 upgrade availability in scan results.
+- Integrated upgrade and reboot status checks into the full refresh workflow.
+- Improved computer information, console output and operation feedback.
+- Added project documentation and MIT license.
+
+## [0.3.0-beta]
+
+- Introduced an interactive menu with individual actions.
+- Added DNS and WinRM connectivity validation.
+- Added upgrade history and pending reboot status checks.
+
+## [0.2.0-alpha]
+
+- Added Group Policy refresh, upgrade restriction checks and Kerberos ticket refresh.
+- Improved compatibility assessment and update scan validation.
+
+## [0.1.0-alpha]
+
+- Initial remote compatibility assessment and Windows Update scan.
