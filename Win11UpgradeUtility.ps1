@@ -1,28 +1,19 @@
-$PC = "COMPUTER_NAME"
+$ErrorActionPreference = "Stop"
+$PC = ""
 
-Invoke-Command -ComputerName $PC -ScriptBlock {
-	
-	$ErrorActionPreference = "Stop"
+$RemoteScript = {
+    param($Action)
+
+    $ErrorActionPreference = "Stop"
 
     $TaskPath = "\Microsoft\Windows\Application Experience\"
-	$TaskName = "Microsoft Compatibility Appraiser"
-	$RegPath = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\TargetVersionUpgradeExperienceIndicators"
-	$WUPath = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate"
+    $TaskName = "Microsoft Compatibility Appraiser"
+    $RegPath = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\TargetVersionUpgradeExperienceIndicators"
+    $WUPath = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate"
 
-	$OS = Get-CimInstance Win32_OperatingSystem
-
-    Write-Host "`n==================================================" -ForegroundColor Cyan
-    Write-Host "Computer: $env:COMPUTERNAME" -ForegroundColor Cyan
-    Write-Host "OS: $($OS.Caption)" -ForegroundColor Cyan
-	Write-Host "Build: $($OS.BuildNumber)" -ForegroundColor Cyan
-    Write-Host "==================================================" -ForegroundColor Cyan
-	
-	if ($OS.Caption -notmatch "Windows 10") {
-        Write-Warning "Computer is not running Windows 10."
-        return
-    }
-
-        Write-Host "`n[1/4] Updating Group Policy..." -ForegroundColor Cyan
+    # --------------------------------------------------
+    # Group Policy
+    # --------------------------------------------------
 
     function Update-ComputerPolicy {
         $GPResult = gpupdate.exe /force /target:computer /wait:120
@@ -51,103 +42,400 @@ Invoke-Command -ComputerName $PC -ScriptBlock {
 		)
 	}
 
-    Update-ComputerPolicy
-
-	Write-Host "`nChecking Windows 11 upgrade policy..."
-
-	if (Test-UpgradeRestriction) {
-		Write-Host "Windows 11 upgrade restriction detected." -ForegroundColor Yellow
-		Write-Host "`nRefreshing computer Kerberos tickets..."
-
-		$KlistResult = klist.exe -li 0x3e7 purge
-		$KlistExitCode = $LASTEXITCODE
-
-		if ($KlistExitCode -ne 0) {
-			Write-Warning "Failed to purge computer Kerberos tickets."
-			return
-		}
-
-		Write-Host "Computer Kerberos tickets purged successfully." -ForegroundColor Green
-
-		Write-Host ""
+    function Invoke-PolicyRefresh {
 		Update-ComputerPolicy
 
-		Write-Host "`nRechecking Windows 11 upgrade policy..."
+		Write-Host ""
+		Write-Host "Checking Windows 11 upgrade policy..."
 
 		if (Test-UpgradeRestriction) {
-			Write-Warning "Windows 11 upgrade is still restricted by policy."
-			return
+			Write-Host "Windows 11 upgrade restriction detected." -ForegroundColor Yellow
+			Write-Host ""
+
+			$Choice = (Read-Host "Refresh computer Kerberos tickets and retry? (Y/N)").Trim().ToUpper()
+
+			if ($Choice -ne "Y") {
+				throw "Windows 11 upgrade is restricted by policy."
+			}
+
+			Write-Host ""
+			Write-Host "Refreshing computer Kerberos tickets..."
+
+			$KlistResult = klist.exe -li 0x3e7 purge
+			$KlistExitCode = $LASTEXITCODE
+
+			if ($KlistExitCode -ne 0) {
+				throw "Failed to purge computer Kerberos tickets."
+			}
+
+			Write-Host "Computer Kerberos tickets purged successfully." -ForegroundColor Green
+
+			Write-Host ""
+			Write-Host "Updating Group Policy again..."
+			Update-ComputerPolicy
+
+			Write-Host ""
+			Write-Host "Rechecking Windows 11 upgrade policy..."
+
+			if (Test-UpgradeRestriction) {
+				throw "Windows 11 upgrade is still restricted by policy."
+			}
 		}
+
+		Write-Host "No Windows 10 target or legacy upgrade restriction detected." -ForegroundColor Green
 	}
 
-    Write-Host "No Windows 10 upgrade restriction detected." -ForegroundColor Green
+    # --------------------------------------------------
+    # Compatibility Appraiser
+    # --------------------------------------------------
 
-    Write-Host "`n[2/4] Running Compatibility Appraiser..." -ForegroundColor Cyan
+    function Invoke-CompatibilityAppraiser {
+        $PreviousRun = (
+            Get-ScheduledTaskInfo -TaskPath $TaskPath -TaskName $TaskName
+        ).LastRunTime
 
-    $PreviousRun = (Get-ScheduledTaskInfo -TaskPath $TaskPath -TaskName $TaskName).LastRunTime
+        Start-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName
+        Start-Sleep -Seconds 10
 
-    Start-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName
-    Start-Sleep -Seconds 10
+        $Deadline = (Get-Date).AddMinutes(5)
 
-    $Deadline = (Get-Date).AddMinutes(5)
+        do {
+            $Task = Get-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName
+            $Info = Get-ScheduledTaskInfo -TaskPath $TaskPath -TaskName $TaskName
 
-    do {
-        $Task = Get-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName
-        $Info = Get-ScheduledTaskInfo -TaskPath $TaskPath -TaskName $TaskName
+            if ($Task.State -eq "Ready" -and $Info.LastRunTime -gt $PreviousRun) {
+                break
+            }
 
-        if ($Task.State -eq "Ready" -and $Info.LastRunTime -gt $PreviousRun) {
-            break
+            Start-Sleep -Seconds 5
+
+        } while ((Get-Date) -lt $Deadline)
+
+        if (
+            $Task.State -ne "Ready" -or
+            $Info.LastTaskResult -ne 0 -or
+            $Info.LastRunTime -le $PreviousRun
+        ) {
+            throw "Appraiser not completed successfully. State: $($Task.State), Result: $($Info.LastTaskResult)"
         }
 
-        Start-Sleep -Seconds 5
-
-    } while ((Get-Date) -lt $Deadline)
-
-    if (
-        $Task.State -ne "Ready" -or
-        $Info.LastTaskResult -ne 0 -or
-        $Info.LastRunTime -le $PreviousRun
-    ) {
-        Write-Warning "Appraiser not completed successfully. State: $($Task.State), Result: $($Info.LastTaskResult)"
-        return
+        Write-Host "Compatibility Appraiser completed successfully." -ForegroundColor Green
     }
 
-    Write-Host "Compatibility Appraiser completed successfully." -ForegroundColor Green
+    # --------------------------------------------------
+    # Compatibility results
+    # --------------------------------------------------
 
-    Write-Host "`n[3/4] Checking Windows 11 compatibility..." -ForegroundColor Cyan
+    function Get-CompatibilityResults {
+        if (-not (Test-Path $RegPath)) {
+            throw "Compatibility assessment registry path not found."
+        }
 
-    $Compatibility = Get-ChildItem $RegPath | ForEach-Object {
-        Get-ItemProperty $_.PSPath |
-            Select-Object PSChildName, UpgEx, UpgExU,
-                RedReason, GatedBlockId, GatedBlockReason
+        $Compatibility = Get-ChildItem $RegPath | ForEach-Object {
+            Get-ItemProperty $_.PSPath |
+                Select-Object PSChildName, UpgEx, UpgExU,
+                    RedReason, GatedBlockId, GatedBlockReason
+        }
+
+        Write-Host ($Compatibility |
+            Format-Table -AutoSize |
+            Out-String -Width 200).Trim()
     }
 
-    Write-Host ($Compatibility | Format-Table -AutoSize | Out-String -Width 200).Trim()
+    # --------------------------------------------------
+    # Windows Update scan
+    # --------------------------------------------------
 
-    Write-Host "`n[4/4] Searching for available updates..." -ForegroundColor Cyan
+    function Search-AvailableUpdates {
+        $Session = New-Object -ComObject Microsoft.Update.Session
+        $Searcher = $Session.CreateUpdateSearcher()
+        $Searcher.Online = $true
 
-    $Session = New-Object -ComObject Microsoft.Update.Session
-    $Searcher = $Session.CreateUpdateSearcher()
-    $Searcher.Online = $true
+        $Result = $Searcher.Search("IsInstalled=0 and IsHidden=0")
 
-    $Result = $Searcher.Search("IsInstalled=0 and IsHidden=0")
+        Write-Host "Scan result: $($Result.ResultCode)"
+        Write-Host "Available updates: $($Result.Updates.Count)"
 
-    Write-Host "Scan result: $($Result.ResultCode)"
-    Write-Host "Available updates: $($Result.Updates.Count)"
-	
-	if ($Result.ResultCode -ne 2) {
-		Write-Warning "Windows Update scan did not complete successfully."
-		return
+        if ($Result.ResultCode -ne 2) {
+            throw "Windows Update scan did not complete successfully."
+        }
+
+        if ($Result.Updates.Count -gt 0) {
+            Write-Host ""
+
+            Write-Host ($Result.Updates |
+                Select-Object Title, IsDownloaded |
+                Format-Table -AutoSize |
+                Out-String -Width 200).Trim()
+        }
+        else {
+            Write-Host "No available updates found." -ForegroundColor Yellow
+        }
+    }
+
+	# --------------------------------------------------
+    # Upgrade and reboot status
+    # --------------------------------------------------
+
+    function Get-UpgradeStatus {
+
+        $OS = Get-CimInstance Win32_OperatingSystem
+
+        $WURebootPending = Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired"
+        $CBSRebootPending = Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending"
+
+        Write-Host "Checking reboot status..." -ForegroundColor Cyan
+        Write-Host ""
+
+        Write-Host "Last boot:          $($OS.LastBootUpTime.ToString('dd.MM.yyyy HH:mm:ss'))"
+        Write-Host "WU reboot pending:  $WURebootPending"
+        Write-Host "CBS reboot pending: $CBSRebootPending"
+
+        Write-Host ""
+        Write-Host "Windows 11 upgrade history..." -ForegroundColor Cyan
+        Write-Host ""
+
+        $Session = New-Object -ComObject Microsoft.Update.Session
+        $Searcher = $Session.CreateUpdateSearcher()
+        $Count = $Searcher.GetTotalHistoryCount()
+
+        $Upgrade = $null
+
+        if ($Count -gt 0) {
+            $Upgrade = $Searcher.QueryHistory(0, [Math]::Min(200, $Count)) |
+                Where-Object { $_.Title -match "Windows 11" -and $_.Operation -eq 1 } |
+                Where-Object { $_.Title -match "Windows 11,\s*(version|razli)" -or $_.Title -match "^Windows 11$" -or $_.Title -match "upgrade to Windows 11|nadgradnja na Windows 11" } |
+                Sort-Object Date -Descending |
+                Select-Object -First 1
+        }
+
+        if ($Upgrade) {
+
+            $UpgradeResult = switch ($Upgrade.ResultCode) {
+                0 { "Not started" }
+                1 { "In progress" }
+                2 { "Succeeded" }
+                3 { "Succeeded with errors" }
+                4 { "Failed" }
+                5 { "Aborted" }
+                default { "Unknown" }
+            }
+
+            $ErrorCode = "0x{0:X8}" -f $Upgrade.HResult
+
+            Write-Host "Title:      $($Upgrade.Title)"
+            Write-Host "Date:       $($Upgrade.Date.ToLocalTime().ToString('dd.MM.yyyy HH:mm:ss'))"
+            Write-Host "Result:     $UpgradeResult ($($Upgrade.ResultCode))"
+            Write-Host "Error code: $ErrorCode"
+        }
+        else {
+            Write-Host "No Windows 11 upgrade history found." -ForegroundColor Yellow
+        }
+
+        Write-Host ""
+
+        if ($OS.Caption -match "Windows 11") {
+            Write-Host "Upgrade status: Windows 11 installed" -ForegroundColor Green
+        }
+        elseif (
+            $Upgrade -and
+            $ErrorCode -eq "0x80242014" -and
+            ($WURebootPending -or $CBSRebootPending)
+        ) {
+            Write-Host "Upgrade status: Pending restart" -ForegroundColor Yellow
+        }
+        elseif ($Upgrade -and $Upgrade.ResultCode -eq 4) {
+            Write-Host "Upgrade status: Failed" -ForegroundColor Red
+        }
+        elseif ($Upgrade -and $Upgrade.ResultCode -eq 5) {
+            Write-Host "Upgrade status: Aborted" -ForegroundColor Red
+        }
+        elseif ($WURebootPending -or $CBSRebootPending) {
+            Write-Host "Upgrade status: Restart required (upgrade not confirmed)" -ForegroundColor Yellow
+        }
+        elseif ($Upgrade -and $Upgrade.ResultCode -eq 1) {
+            Write-Host "Upgrade status: In progress (last recorded result)" -ForegroundColor Cyan
+        }
+        else {
+            Write-Host "Upgrade status: Not confirmed" -ForegroundColor Yellow
+        }
+    }
+
+    # --------------------------------------------------
+    # Computer information
+    # --------------------------------------------------
+
+    $OS = Get-CimInstance Win32_OperatingSystem
+
+    Write-Host ""
+    Write-Host "==================================================" -ForegroundColor Cyan
+    Write-Host "Computer: $env:COMPUTERNAME" -ForegroundColor Cyan
+    Write-Host "OS: $($OS.Caption)" -ForegroundColor Cyan
+    Write-Host "Build: $($OS.BuildNumber)" -ForegroundColor Cyan
+    Write-Host "==================================================" -ForegroundColor Cyan
+    Write-Host ""
+
+    if ($Action -notin @("5", "6") -and $OS.Caption -notmatch "Windows 10") {
+		throw "Computer is not running Windows 10."
 	}
 
-    if ($Result.Updates.Count -gt 0) {
+    # --------------------------------------------------
+    # Execute selected action
+    # --------------------------------------------------
+
+    switch ($Action) {
+
+        "1" {
+            Write-Host "[1/4] Updating Group Policy..." -ForegroundColor Cyan
+            Write-Host ""
+            Invoke-PolicyRefresh
+
+            Write-Host ""
+            Write-Host "[2/4] Running Compatibility Appraiser..." -ForegroundColor Cyan
+            Write-Host ""
+            Invoke-CompatibilityAppraiser
+
+            Write-Host ""
+            Write-Host "[3/4] Checking Windows 11 compatibility..." -ForegroundColor Cyan
+            Write-Host ""
+            Get-CompatibilityResults
+
+            Write-Host ""
+            Write-Host "[4/4] Searching for available updates..." -ForegroundColor Cyan
+            Write-Host ""
+            Search-AvailableUpdates
+        }
+
+        "2" {
+            Write-Host "Updating Group Policy..." -ForegroundColor Cyan
+            Write-Host ""
+            Invoke-PolicyRefresh
+        }
+
+        "3" {
+            Write-Host "Running Compatibility Appraiser..." -ForegroundColor Cyan
+            Write-Host ""
+            Invoke-CompatibilityAppraiser
+
+            Write-Host ""
+            Write-Host "Checking Windows 11 compatibility..." -ForegroundColor Cyan
+            Write-Host ""
+            Get-CompatibilityResults
+        }
+
+        "4" {
+            Write-Host "Checking Windows 11 compatibility..." -ForegroundColor Cyan
+            Write-Host ""
+            Get-CompatibilityResults
+        }
+
+        "5" {
+            Write-Host "Searching for available updates..." -ForegroundColor Cyan
+            Write-Host ""
+            Search-AvailableUpdates
+        }
+		
+		"6" {
+            Get-UpgradeStatus
+        }
+
+        default {
+            throw "Invalid action selected."
+        }
+    }
+
+    Write-Host ""
+	Write-Host "Operation completed successfully." -ForegroundColor Green
+	}
+
+# --------------------------------------------------
+# Interactive menu
+# --------------------------------------------------
+
+while ($true) {
+
+    if ([string]::IsNullOrWhiteSpace($PC)) {
+        Write-Host ""
+        Write-Host "==================================================" -ForegroundColor Cyan
+        Write-Host "Windows 11 Upgrade Utility" -ForegroundColor Cyan
+        Write-Host "==================================================" -ForegroundColor Cyan
+        Write-Host ""
+
+        $PC = (Read-Host "Enter computer name (0 to exit)").Trim().ToUpper()
+
+		if ($PC -eq "0") {
+			break
+		}
+
+		if ([string]::IsNullOrWhiteSpace($PC)) {
+			continue
+		}
+
 		Write-Host ""
-		Write-Host ($Result.Updates |
-			Select-Object Title, IsDownloaded |
-			Format-Table -AutoSize | Out-String -Width 200).Trim()
+		Write-Host "Checking computer availability..." -ForegroundColor Cyan
+
+		try {
+			Resolve-DnsName -Name $PC -ErrorAction Stop | Out-Null
+			Write-Host "DNS resolution: OK" -ForegroundColor Green
+
+			Test-WSMan -ComputerName $PC -ErrorAction Stop | Out-Null
+			Write-Host "WinRM connection: OK" -ForegroundColor Green
+		}
+		catch {
+			Write-Host "Computer validation failed: $PC" -ForegroundColor Red
+			Write-Host $_.Exception.Message -ForegroundColor Red
+
+			$PC = ""
+			continue
+		}
+    }
+
+    Write-Host ""
+    Write-Host "Computer: $PC" -ForegroundColor Cyan
+    Write-Host ""
+    Write-Host "SELECT ACTION" -ForegroundColor Cyan
+    Write-Host "--------------------------------------------------"
+    Write-Host "[1] Full upgrade refresh"
+    Write-Host "[2] Refresh Group Policy and Kerberos tickets"
+    Write-Host "[3] Run Compatibility Appraiser"
+    Write-Host "[4] Check Windows 11 compatibility"
+    Write-Host "[5] Search for available updates"
+	Write-Host "[6] Check upgrade and reboot status"
+    Write-Host ""
+    Write-Host "[C] Change computer"
+    Write-Host "[0] Exit"
+    Write-Host ""
+
+    $Choice = (Read-Host "Select option").Trim().ToUpper()
+
+    if ($Choice -eq "0") {
+        break
+    }
+
+    if ($Choice -eq "C") {
+        $PC = ""
+        continue
+    }
+
+    if ($Choice -notin @("1", "2", "3", "4", "5", "6")) {
+		Write-Warning "Invalid option. Please try again."
+		continue
 	}
 
-    Write-Host "`n==================================================" -ForegroundColor Cyan
-    Write-Host "Finished: $env:COMPUTERNAME" -ForegroundColor Green
-    Write-Host "==================================================`n" -ForegroundColor Cyan
+    try {
+        Invoke-Command `
+            -ComputerName $PC `
+            -ScriptBlock $RemoteScript `
+            -ArgumentList $Choice `
+            -ErrorAction Stop
+    }
+    catch {
+        Write-Host ""
+        Write-Host "ERROR on ${PC}:" -ForegroundColor Red
+        Write-Host $_.Exception.Message -ForegroundColor Red
+        Write-Host ""
+    }
+	
+	Write-Host ""
+	Read-Host "Press Enter to return to menu" | Out-Null
 }
