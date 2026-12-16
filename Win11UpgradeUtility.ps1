@@ -5,6 +5,8 @@ $RemoteScript = {
     param($Action)
 
     $ErrorActionPreference = "Stop"
+	
+    $script:PolicyWarning = $false
 
     $TaskPath = "\Microsoft\Windows\Application Experience\"
     $TaskName = "Microsoft Compatibility Appraiser"
@@ -12,78 +14,112 @@ $RemoteScript = {
     $WUPath = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate"
 
     # --------------------------------------------------
+    # Helper functions
+    # --------------------------------------------------
+	
+    function Confirm-Action {
+        param([string]$Message)
+
+        do {
+            $Choice = (Read-Host "$Message (y/N)").Trim()
+
+            if ($Choice -eq "Y") {
+                return $true
+            }
+
+            if ($Choice -in @("N", "")) {
+                return $false
+            }
+
+            Write-Host "Invalid option. Enter Y or N." -ForegroundColor Yellow
+        } while ($true)
+    }
+	
+    # --------------------------------------------------
     # Group Policy
     # --------------------------------------------------
 
     function Update-ComputerPolicy {
-        $GPResult = gpupdate.exe /force /target:computer /wait:120
-        $GPExitCode = $LASTEXITCODE
+        $Process = Start-Process -FilePath "gpupdate.exe" `
+            -ArgumentList "/force /target:computer /wait:120" `
+            -NoNewWindow -PassThru
 
-        $GPResult | Where-Object { $_ -match '\S' } | ForEach-Object {
-            Write-Host $_
+        $null = $Process.Handle
+
+        if (-not $Process.WaitForExit(180000)) {
+            Stop-Process -Id $Process.Id -Force -ErrorAction SilentlyContinue
+
+            Write-Warning "Group Policy update timed out."
+
+            if (-not (Confirm-Action "Continue anyway?")) {
+                throw "Operation cancelled."
+            }
+
+            $script:PolicyWarning = $true
+            return
         }
 
-        if ($GPExitCode -ne 0) {
-            throw "Group Policy update failed or timed out."
+        if ($Process.ExitCode -ne 0) {
+            throw "Group Policy update failed. Exit code: $($Process.ExitCode)"
         }
+
+        Write-Host "Group Policy updated successfully." -ForegroundColor Green
     }
 
     function Test-UpgradeRestriction {
-		if (-not (Test-Path $WUPath)) {
-			return $false
-		}
+        if (-not (Test-Path $WUPath)) {
+            return $false
+        }
 
-		$Policy = Get-ItemProperty $WUPath
+        $Policy = Get-ItemProperty $WUPath
 
-		return (
-			($Policy.TargetReleaseVersion -eq 1 -and
-			 $Policy.ProductVersion -eq "Windows 10") -or
-			$Policy.DisableOSUpgrade -eq 1
-		)
-	}
+        return (
+            ($Policy.TargetReleaseVersion -eq 1 -and
+            $Policy.ProductVersion -eq "Windows 10") -or
+            $Policy.DisableOSUpgrade -eq 1
+        )
+    }
 
     function Invoke-PolicyRefresh {
-		Update-ComputerPolicy
+        Update-ComputerPolicy
 
-		Write-Host ""
-		Write-Host "Checking Windows 11 upgrade policy..."
+        Write-Host ""
+        Write-Host "Checking Windows 11 upgrade policy..."
 
-		if (Test-UpgradeRestriction) {
-			Write-Host "Windows 11 upgrade restriction detected." -ForegroundColor Yellow
-			Write-Host ""
+        if (Test-UpgradeRestriction) {
+            Write-Host "Windows 11 upgrade restriction detected." -ForegroundColor Yellow
+            Write-Host ""
 
-			$Choice = (Read-Host "Refresh computer Kerberos tickets and retry? (Y/N)").Trim().ToUpper()
+            if (-not (Confirm-Action "Refresh computer Kerberos tickets and retry?")) {
+                throw "Operation cancelled."
+            }
 
-			if ($Choice -ne "Y") {
-				throw "Windows 11 upgrade is restricted by policy."
-			}
+            Write-Host ""
+            Write-Host "Refreshing computer Kerberos tickets..."
 
-			Write-Host ""
-			Write-Host "Refreshing computer Kerberos tickets..."
+            klist.exe -li 0x3e7 purge | Out-Null
+            $KlistExitCode = $LASTEXITCODE
 
-			$KlistResult = klist.exe -li 0x3e7 purge
-			$KlistExitCode = $LASTEXITCODE
+            if ($KlistExitCode -ne 0) {
+                throw "Failed to purge computer Kerberos tickets."
+            }
 
-			if ($KlistExitCode -ne 0) {
-				throw "Failed to purge computer Kerberos tickets."
-			}
+            Write-Host "Computer Kerberos tickets purged successfully." -ForegroundColor Green
 
-			Write-Host "Computer Kerberos tickets purged successfully." -ForegroundColor Green
+            Write-Host ""
+            Write-Host "Updating Group Policy again..."
+            Update-ComputerPolicy
 
-			Write-Host ""
-			Write-Host "Updating Group Policy again..."
-			Update-ComputerPolicy
+            Write-Host ""
+            Write-Host "Rechecking Windows 11 upgrade policy..."
 
-			Write-Host ""
-			Write-Host "Rechecking Windows 11 upgrade policy..."
+            if (Test-UpgradeRestriction) {
+                throw "Windows 11 upgrade is still restricted by policy."
+            }
+        }
 
-			if (Test-UpgradeRestriction) {
-				throw "Windows 11 upgrade is still restricted by policy."
-			}
-		}
-
-		Write-Host "No Windows 10 target or legacy upgrade restriction detected." -ForegroundColor Green
-	}
+        Write-Host "No Windows 10 target or legacy upgrade restriction detected." -ForegroundColor Green
+    }
 
     # --------------------------------------------------
     # Compatibility Appraiser
@@ -130,20 +166,12 @@ $RemoteScript = {
             Write-Host "Existing compatibility data may be outdated." -ForegroundColor Yellow
             Write-Host ""
 
-            do {
-                $Continue = (Read-Host "Continue anyway? (Y/N, default: N)").Trim().ToUpper()
+            if (-not (Confirm-Action "Continue anyway?")) {
+                throw "Operation cancelled."
+            }
 
-                if ($Continue -eq "Y") {
-                    Write-Host "Continuing with existing compatibility data." -ForegroundColor Yellow
-                    return "ContinueWithWarning"
-                }
-
-                if ($Continue -in @("N", "")) {
-                    return "Cancelled"
-                }
-
-                Write-Host "Invalid option. Enter Y or N." -ForegroundColor Yellow
-            } while ($true)
+            Write-Host "Continuing with existing compatibility data." -ForegroundColor Yellow
+            return "ContinueWithWarning"
         }
 
         throw "Appraiser not completed successfully. State: $($Task.State), Result: $($Info.LastTaskResult)"
@@ -179,14 +207,14 @@ $RemoteScript = {
             }
 
             [PSCustomObject]@{
-                PSChildName    = $Data.PSChildName
-                UpgEx          = $Data.UpgEx
-                UpgExU         = $Data.UpgExU
-                RedReason      = $Data.RedReason
-                GatedBlockId   = $Data.GatedBlockId
+                PSChildName      = $Data.PSChildName
+                UpgEx            = $Data.UpgEx
+                UpgExU           = $Data.UpgExU
+                RedReason        = $Data.RedReason
+                GatedBlockId     = $Data.GatedBlockId
                 GatedBlockReason = $Data.GatedBlockReason
-                LastAssessment = $LastAssessment
-                AssessmentAge  = $AssessmentAge
+                LastAssessment   = $LastAssessment
+                AssessmentAge    = $AssessmentAge
             }
         }
 
@@ -229,16 +257,16 @@ $RemoteScript = {
             Write-Host "No available updates found." -ForegroundColor Yellow
         }
 		
-		$Windows11Upgrade = $Result.Updates |
-		Where-Object {
-			$_.Title -match "^Windows 11$|^Windows 11,\s*(version|razli)|^(upgrade to|nadgradnja na) Windows 11\b"
-		}
+        $Windows11Upgrade = $Result.Updates |
+        Where-Object {
+            $_.Title -match "^Windows 11$|^Windows 11,\s*(version|razli)|^(upgrade to|nadgradnja na) Windows 11\b"
+        }
 
-		Write-Host ""
+        Write-Host ""
 
-		if ($OS.Caption -match "Windows 10" -and -not $Windows11Upgrade) {
-			Write-Host "Windows 11 upgrade not currently offered." -ForegroundColor Yellow
-		}
+        if ($OS.Caption -match "Windows 10" -and -not $Windows11Upgrade) {
+            Write-Host "Windows 11 upgrade not currently offered." -ForegroundColor Yellow
+        }
     }
 
     # --------------------------------------------------
@@ -268,10 +296,10 @@ $RemoteScript = {
 
         if ($Count -gt 0) {
             $Upgrade = $Searcher.QueryHistory(0, [Math]::Min(200, $Count)) |
-                Where-Object { $_.Title -match "Windows 11" -and $_.Operation -eq 1 } |
-                Where-Object { $_.Title -match "Windows 11,\s*(version|razli)" -or $_.Title -match "^Windows 11$" -or $_.Title -match "upgrade to Windows 11|nadgradnja na Windows 11" } |
-                Sort-Object Date -Descending |
-                Select-Object -First 1
+            Where-Object { $_.Title -match "Windows 11" -and $_.Operation -eq 1 } |
+            Where-Object { $_.Title -match "Windows 11,\s*(version|razli)" -or $_.Title -match "^Windows 11$" -or $_.Title -match "upgrade to Windows 11|nadgradnja na Windows 11" } |
+            Sort-Object Date -Descending |
+            Select-Object -First 1
         }
 
         if ($Upgrade) {
@@ -332,11 +360,11 @@ $RemoteScript = {
 
     $OS = Get-CimInstance Win32_OperatingSystem
 
-	if ($Action -notin @("5", "6") -and $OS.Caption -notmatch "Windows 10") {
-		throw "Computer is not running Windows 10."
-	}
+    if ($Action -notin @("5", "6") -and $OS.Caption -notmatch "Windows 10") {
+        throw "Computer is not running Windows 10."
+    }
 
-	Write-Host ""
+    Write-Host ""
 
     # --------------------------------------------------
     # Execute selected action
@@ -356,10 +384,6 @@ $RemoteScript = {
             Write-Host ""
             $AppraiserResult = Invoke-CompatibilityAppraiser
 
-            if ($AppraiserResult -eq "Cancelled") {
-                break
-            }
-
             Write-Host ""
             Write-Host "[3/5] Checking Windows 11 compatibility..." -ForegroundColor Cyan
             Write-Host ""
@@ -370,10 +394,10 @@ $RemoteScript = {
             Write-Host ""
             Search-AvailableUpdates
 			
-			Write-Host ""
-			Write-Host "[5/5] Checking upgrade and reboot status..." -ForegroundColor Cyan
-			Write-Host ""
-			Get-UpgradeStatus
+            Write-Host ""
+            Write-Host "[5/5] Checking upgrade and reboot status..." -ForegroundColor Cyan
+            Write-Host ""
+            Get-UpgradeStatus
         }
 
         "2" {
@@ -386,10 +410,6 @@ $RemoteScript = {
             Write-Host "Running Compatibility Appraiser..." -ForegroundColor Cyan
             Write-Host ""
             $AppraiserResult = Invoke-CompatibilityAppraiser
-
-            if ($AppraiserResult -eq "Cancelled") {
-                break
-            }
 
             Write-Host ""
             Write-Host "Checking Windows 11 compatibility..." -ForegroundColor Cyan
@@ -410,8 +430,8 @@ $RemoteScript = {
         }
 
         "6" {
-			Write-Host "Checking upgrade and reboot status..." -ForegroundColor Cyan
-			Write-Host ""
+            Write-Host "Checking upgrade and reboot status..." -ForegroundColor Cyan
+            Write-Host ""
             Get-UpgradeStatus
         }
 
@@ -422,15 +442,12 @@ $RemoteScript = {
 
     Write-Host ""
 
-	if ($AppraiserResult -eq "Cancelled") {
-		Write-Host "${env:COMPUTERNAME}: Operation cancelled by user." -ForegroundColor Yellow
-	}
-	elseif ($AppraiserResult -eq "ContinueWithWarning") {
-		Write-Host "${env:COMPUTERNAME}: Operation completed with warnings." -ForegroundColor Yellow
-	}
-	else {
-		Write-Host "${env:COMPUTERNAME}: Operation completed successfully." -ForegroundColor Green
-	}
+    if ($AppraiserResult -eq "ContinueWithWarning" -or $script:PolicyWarning) {
+        Write-Host "${env:COMPUTERNAME}: Operation completed with warnings." -ForegroundColor Yellow
+    }
+    else {
+        Write-Host "${env:COMPUTERNAME}: Operation completed successfully." -ForegroundColor Green
+    }
 }
 
 # --------------------------------------------------
@@ -466,15 +483,15 @@ while ($true) {
             Test-WSMan -ComputerName $PC -ErrorAction Stop | Out-Null
             Write-Host "WinRM connection: OK" -ForegroundColor Green
 			
-			$ComputerInfo = Invoke-Command -ComputerName $PC -ScriptBlock {
-			$OS = Get-CimInstance Win32_OperatingSystem
-			$DisplayVersion = (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion" -ErrorAction SilentlyContinue).DisplayVersion
+            $ComputerInfo = Invoke-Command -ComputerName $PC -ScriptBlock {
+                $OS = Get-CimInstance Win32_OperatingSystem
+                $DisplayVersion = (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion" -ErrorAction SilentlyContinue).DisplayVersion
 
-			[PSCustomObject]@{
-				OS    = "$($OS.Caption) $DisplayVersion".Trim()
-				Build = $OS.BuildNumber
-			}
-		} -ErrorAction Stop
+                [PSCustomObject]@{
+                    OS    = "$($OS.Caption) $DisplayVersion".Trim()
+                    Build = $OS.BuildNumber
+                }
+            } -ErrorAction Stop
         }
         catch {
             Write-Host "Computer validation failed: $PC" -ForegroundColor Red
@@ -486,17 +503,17 @@ while ($true) {
     }
 
     Write-Host ""
-	Write-Host "==================================================" -ForegroundColor Cyan
-	Write-Host "Computer: $PC" -ForegroundColor Cyan
-	Write-Host "OS: $($ComputerInfo.OS)" -ForegroundColor Cyan
-	Write-Host "Build: $($ComputerInfo.Build)" -ForegroundColor Cyan
-	Write-Host "==================================================" -ForegroundColor Cyan
-	Write-Host ""
+    Write-Host "==================================================" -ForegroundColor Cyan
+    Write-Host "Computer: $PC" -ForegroundColor Cyan
+    Write-Host "OS: $($ComputerInfo.OS)" -ForegroundColor Cyan
+    Write-Host "Build: $($ComputerInfo.Build)" -ForegroundColor Cyan
+    Write-Host "==================================================" -ForegroundColor Cyan
+    Write-Host ""
 	
     Write-Host "SELECT ACTION" -ForegroundColor Cyan
     Write-Host "--------------------------------------------------"
     Write-Host "[1] Full upgrade refresh"
-    Write-Host "[2] Refresh Group Policy and Kerberos tickets"
+    Write-Host "[2] Refresh Group Policy"
     Write-Host "[3] Run Compatibility Appraiser"
     Write-Host "[4] Check Windows 11 compatibility"
     Write-Host "[5] Search for available updates"
@@ -506,7 +523,7 @@ while ($true) {
     Write-Host "[0] Exit"
     Write-Host ""
 
-    $Choice = (Read-Host "Select option").Trim().ToUpper()
+    $Choice = (Read-Host "Select option").Trim()
 
     if ($Choice -eq "0") {
         break
@@ -531,8 +548,15 @@ while ($true) {
     }
     catch {
         Write-Host ""
-        Write-Host "ERROR on ${PC}:" -ForegroundColor Red
-        Write-Host $_.Exception.Message -ForegroundColor Red
+
+        if ($_.Exception.Message -eq "Operation cancelled.") {
+            Write-Host "${PC}: Operation cancelled by user." -ForegroundColor Yellow
+        }
+        else {
+            Write-Host "ERROR on ${PC}:" -ForegroundColor Red
+            Write-Host $_.Exception.Message -ForegroundColor Red
+        }
+
         Write-Host ""
     }
 

@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.0.1]
+
+- Fixed potential hangs during Group Policy refresh by adding timeout handling with optional continuation.
+- Unified confirmation prompts and cancellation handling.
+- Improved console feedback and code readability.
+
 ## [1.0.0]
 
 First stable release.
