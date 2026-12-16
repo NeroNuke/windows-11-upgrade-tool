@@ -5,7 +5,7 @@ $RemoteScript = {
     param($Action)
 
     $ErrorActionPreference = "Stop"
-	
+    
     $script:PolicyWarning = $false
 
     $TaskPath = "\Microsoft\Windows\Application Experience\"
@@ -16,7 +16,7 @@ $RemoteScript = {
     # --------------------------------------------------
     # Helper functions
     # --------------------------------------------------
-	
+    
     function Confirm-Action {
         param([string]$Message)
 
@@ -34,7 +34,7 @@ $RemoteScript = {
             Write-Host "Invalid option. Enter Y or N." -ForegroundColor Yellow
         } while ($true)
     }
-	
+    
     # --------------------------------------------------
     # Group Policy
     # --------------------------------------------------
@@ -81,6 +81,14 @@ $RemoteScript = {
     }
 
     function Invoke-PolicyRefresh {
+        param([switch]$ForceRefresh)
+
+        if (-not $ForceRefresh -and -not (Test-UpgradeRestriction)) {
+            Write-Host "No upgrade restriction detected. Skipping Group Policy refresh." -ForegroundColor Green
+            return
+        }
+
+        Write-Host "Updating Group Policy..." -ForegroundColor Cyan
         Update-ComputerPolicy
 
         Write-Host ""
@@ -256,7 +264,7 @@ $RemoteScript = {
         else {
             Write-Host "No available updates found." -ForegroundColor Yellow
         }
-		
+        
         $Windows11Upgrade = $Result.Updates |
         Where-Object {
             $_.Title -match "^Windows 11$|^Windows 11,\s*(version|razli)|^(upgrade to|nadgradnja na) Windows 11\b"
@@ -375,7 +383,7 @@ $RemoteScript = {
     switch ($Action) {
 
         "1" {
-            Write-Host "[1/5] Updating Group Policy..." -ForegroundColor Cyan
+            Write-Host "[1/5] Checking upgrade policy..." -ForegroundColor Cyan
             Write-Host ""
             Invoke-PolicyRefresh
 
@@ -393,7 +401,7 @@ $RemoteScript = {
             Write-Host "[4/5] Searching for available updates..." -ForegroundColor Cyan
             Write-Host ""
             Search-AvailableUpdates
-			
+            
             Write-Host ""
             Write-Host "[5/5] Checking upgrade and reboot status..." -ForegroundColor Cyan
             Write-Host ""
@@ -403,7 +411,7 @@ $RemoteScript = {
         "2" {
             Write-Host "Updating Group Policy..." -ForegroundColor Cyan
             Write-Host ""
-            Invoke-PolicyRefresh
+            Invoke-PolicyRefresh -ForceRefresh
         }
 
         "3" {
@@ -482,7 +490,7 @@ while ($true) {
 
             Test-WSMan -ComputerName $PC -ErrorAction Stop | Out-Null
             Write-Host "WinRM connection: OK" -ForegroundColor Green
-			
+            
             $ComputerInfo = Invoke-Command -ComputerName $PC -ScriptBlock {
                 $OS = Get-CimInstance Win32_OperatingSystem
                 $DisplayVersion = (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion" -ErrorAction SilentlyContinue).DisplayVersion
@@ -509,7 +517,7 @@ while ($true) {
     Write-Host "Build: $($ComputerInfo.Build)" -ForegroundColor Cyan
     Write-Host "==================================================" -ForegroundColor Cyan
     Write-Host ""
-	
+    
     Write-Host "SELECT ACTION" -ForegroundColor Cyan
     Write-Host "--------------------------------------------------"
     Write-Host "[1] Full upgrade refresh"

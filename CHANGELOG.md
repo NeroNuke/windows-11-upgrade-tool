@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.0.2]
+
+- Optimized Group Policy refresh by skipping unnecessary updates when no upgrade restriction is detected.
+- Retained forced Group Policy refresh as a separate menu action.
+
 ## [1.0.1]
 
 - Fixed potential hangs during Group Policy refresh by adding timeout handling with optional continuation.

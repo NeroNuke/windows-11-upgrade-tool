@@ -43,7 +43,7 @@ Your current Windows credentials are used for remote connections. Follow your or
 
 | Option | Action | Description |
 | :---: | --- | --- |
-| 1 | Full upgrade refresh | Refresh Group Policy, run the Compatibility Appraiser, display compatibility results, scan for updates and check upgrade status. |
+| 1 | Full upgrade refresh | Check upgrade restrictions and refresh Group Policy if needed, run the Compatibility Appraiser, display compatibility results, scan for updates and check upgrade status. |
 | 2 | Refresh Group Policy | Refresh computer policy and, if a restriction is detected, offer to purge computer Kerberos tickets and retry. |
 | 3 | Run Compatibility Appraiser | Start the assessment and display its compatibility indicators. |
 | 4 | Check Windows 11 compatibility | Read the existing compatibility indicators from the registry without starting a new assessment. |
