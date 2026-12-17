@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.0.3]
+
+- Fixed duplicate Group Policy messages.
+- Improved console output spacing and consistency.
+
 ## [1.0.2]
 
 - Optimized Group Policy refresh by skipping unnecessary updates when no upgrade restriction is detected.

@@ -83,12 +83,15 @@ $RemoteScript = {
     function Invoke-PolicyRefresh {
         param([switch]$ForceRefresh)
 
-        if (-not $ForceRefresh -and -not (Test-UpgradeRestriction)) {
-            Write-Host "No upgrade restriction detected. Skipping Group Policy refresh." -ForegroundColor Green
-            return
+        if (-not $ForceRefresh) {
+            if (-not (Test-UpgradeRestriction)) {
+                Write-Host "No upgrade restriction detected. Skipping Group Policy refresh." -ForegroundColor Green
+                return
+            }
+
+            Write-Host "Upgrade restriction detected. Updating Group Policy..." -ForegroundColor Yellow
         }
 
-        Write-Host "Updating Group Policy..." -ForegroundColor Cyan
         Update-ComputerPolicy
 
         Write-Host ""
@@ -270,9 +273,8 @@ $RemoteScript = {
             $_.Title -match "^Windows 11$|^Windows 11,\s*(version|razli)|^(upgrade to|nadgradnja na) Windows 11\b"
         }
 
-        Write-Host ""
-
         if ($OS.Caption -match "Windows 10" -and -not $Windows11Upgrade) {
+            Write-Host ""
             Write-Host "Windows 11 upgrade not currently offered." -ForegroundColor Yellow
         }
     }
@@ -564,8 +566,6 @@ while ($true) {
             Write-Host "ERROR on ${PC}:" -ForegroundColor Red
             Write-Host $_.Exception.Message -ForegroundColor Red
         }
-
-        Write-Host ""
     }
 
     Write-Host ""
