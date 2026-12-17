@@ -1,6 +1,6 @@
 # Windows 11 Upgrade Utility
 
-A PowerShell utility for IT administrators to assess Windows 11 upgrade readiness and troubleshoot missing upgrade offers on remote Windows computers.
+A PowerShell utility for IT administrators to assess Windows 10 -> 11 upgrade readiness and troubleshoot missing upgrade offers on remote Windows computers.
 
 The utility brings Group Policy refresh, compatibility assessment, Windows Update scanning and upgrade status checks together in a single interactive menu.
 
@@ -21,7 +21,6 @@ The utility brings Group Policy refresh, compatibility assessment, Windows Updat
 - Network access to the target Windows computer and working name resolution.
 - PowerShell remoting (WinRM) configured and accessible on the target.
 - Sufficient administrative permissions on the target computer.
-- Access to the target computer's configured Windows Update infrastructure for online scans.
 
 The upgrade refresh and compatibility checks are intended for Windows 10 targets. Update scanning and upgrade status checks can also be used on Windows 11 targets.
 
@@ -55,12 +54,11 @@ Your current Windows credentials are used for remote connections. Follow your or
 ## Important notes
 
 - The utility does not install or download Windows 11, bypass hardware requirements, or forcibly remove upgrade restrictions or restart a computer.
-- Refreshing computer Group Policy and purging computer Kerberos tickets can affect the target's active policies and authentication state. Only use these actions on computers you administer.
 - A successful compatibility assessment does not guarantee that Windows Update will offer an upgrade immediately. Policies, update sources, safeguard holds and other factors may affect availability.
 - If the Appraiser returns `E_PENDING` and you choose to continue, existing compatibility information may be outdated.
 - Upgrade status is inferred from the current OS, Windows Update history and reboot indicators. Upgrade-title matching currently recognizes English and Slovenian title patterns; other display languages may not be recognized.
-- Test the utility in your environment before using it broadly.
 - If Group Policy refresh times out and you choose to continue, policy processing may still be in progress.
+- Test the utility in your environment before using it broadly.
 
 ## License
 
